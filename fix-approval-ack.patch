@@ -1,0 +1,187 @@
+diff --git a/lib/features/approval-channel.js b/lib/features/approval-channel.js
+index b9535af..bd27fbb 100644
+--- a/lib/features/approval-channel.js
++++ b/lib/features/approval-channel.js
+@@ -45,11 +45,17 @@ export class ApprovalChannel {
+     sender;
+     logger;
+     config;
+-    constructor(manager, sender, config, logger) {
++    constructor(manager, sender, config, logger, warm) {
+         this.manager = manager;
+         this.sender = sender;
+         this.config = config;
+         this.logger = logger;
++        /**
++         * 连接预热回调（2026-12-05）：审批卡挂出期间周期性调用，保持到开放平台的
++         * HTTP 连接常热。QQ 客户端等回执的窗口只有 2 秒左右，冷连接握手实测
++         * 0.3–1.8s，回执迟到客户端就弹「请求第三方失败」——点击其实已经生效。
++         */
++        this.warm = typeof warm === 'function' ? warm : null;
+     }
+     /**
+      * 注册 approval/request waterfall answerer。
+@@ -80,6 +86,7 @@ export class ApprovalChannel {
+             return;
+         this.pending.delete(sessionKey);
+         this.removeAbort(entry);
++        this.stopKeepAlive(entry);
+         entry.resolve('cancelled');
+     }
+     /** 按钮点击决策：解码 button_data，校验点击者授权，settle pending 审批 */
+@@ -114,6 +121,7 @@ export class ApprovalChannel {
+         }
+         this.pending.delete(record.sessionKey);
+         this.removeAbort(entry);
++        this.stopKeepAlive(entry);
+         entry.resolve(button.d === 'allow' ? 'allowed-once' : 'rejected');
+         return true;
+     }
+@@ -135,11 +143,25 @@ export class ApprovalChannel {
+         }
+         return new Promise((resolve) => {
+             const entry = { record, request, resolve, nonce };
++            // 挂出期间保持连接常热（最多 5 分钟），让本人点按钮时回执走已建立的连接
++            if (this.warm) {
++                const startedAt = Date.now();
++                const timer = setInterval(() => {
++                    if (Date.now() - startedAt > 5 * 60 * 1000) {
++                        clearInterval(timer);
++                        return;
++                    }
++                    this.warm();
++                }, 2500);
++                timer.unref?.();
++                entry.keepAlive = timer;
++            }
+             if (request.signal) {
+                 const onAbort = () => {
+                     if (this.pending.get(key) !== entry)
+                         return;
+                     this.pending.delete(key);
++                    this.stopKeepAlive(entry);
+                     resolve('cancelled');
+                 };
+                 entry.onAbort = onAbort;
+@@ -149,6 +171,12 @@ export class ApprovalChannel {
+             this.logger.info(`im-qqbot: approval sent to QQ, waiting for decision key=${key}`);
+         });
+     }
++    stopKeepAlive(entry) {
++        if (entry.keepAlive) {
++            clearInterval(entry.keepAlive);
++            entry.keepAlive = null;
++        }
++    }
+     removeAbort(entry) {
+         if (entry.onAbort && entry.request.signal) {
+             entry.request.signal.removeEventListener('abort', entry.onAbort);
+diff --git a/lib/gateway/bootstrap.js b/lib/gateway/bootstrap.js
+index 29c737a..3eabca6 100644
+--- a/lib/gateway/bootstrap.js
++++ b/lib/gateway/bootstrap.js
+@@ -1,3 +1,5 @@
++import { appendFileSync, mkdirSync } from 'node:fs';
++import path from 'node:path';
+ import { QQBot } from '@tencent-connect/qqbot-nodejs';
+ import { SessionManager } from "../session/index.js";
+ import { handleInbound, createOutboundHandler } from "../transport/index.js";
+@@ -14,6 +16,21 @@ import { startMediaCleanup } from "../media/media-cleaner.js";
+ import { ensureVisionInputModal, registerDescribeImageTool } from "../media/vision-tool.js";
+ import { registerSendFileTool } from "../media/send-file-tool.js";
+ import { DeliverablesDeliverer } from "../transport/deliverables.js";
++/**
++ * 诊断日志（2026-12-05，临时补丁）：记录按钮点击回执结果。
++ * 只写状态码 / 错误类型 / 错误码 / 耗时，不写 interaction id、消息内容或任何凭据。
++ * 文件可用环境变量 QQBOT_ACK_LOG 覆盖，默认写 QQ 机器人工作区状态目录。
++ */
++function appendAckLog(entry) {
++    try {
++        const file = process.env.QQBOT_ACK_LOG || 'D:\\Workspace\\DeepSeekHarness\\QQ机器人\\状态\\interaction-ack.jsonl';
++        mkdirSync(path.dirname(file), { recursive: true });
++        appendFileSync(file, `${JSON.stringify(entry)}\n`, 'utf8');
++    }
++    catch {
++        /* 诊断日志失败不影响主流程 */
++    }
++}
+ /**
+  * interaction 统一分发器：按 button_data 的顶层 `t` 判别字段，路由到对应
+  * channel（question / approval）。QQ 只有一个 interaction 入口，集中路由
+@@ -109,18 +126,73 @@ export async function bootstrapGateway(ctx, agents, config, logger) {
+     manager.questionChannel = questionChannel;
+     questionChannel.install(ctx);
+     // ── 审批通道（approval/request → QQ 两按钮审批） ──
+-    const approvalChannel = new ApprovalChannel(manager, sender, config, logger);
++    // 连接预热（2026-12-05）：审批卡挂出期间每 2.5s 打一次轻量 GET /gateway。
++    // QQ 客户端等按钮回执的窗口只有 2 秒左右，而空闲连接会被池子回收，点击时
++    // 重新握手在移动网络/VPN 下实测 0.3–1.8s，回执迟到客户端就弹「请求第三方失败」。
++    const warmApprovalApi = () => {
++        void (async () => {
++            try {
++                const token = await bot.tokenManager.getAccessToken(bot.creds.appId, bot.creds.clientSecret);
++                const base = (process.env.QQBOT_BASE_URL || 'https://api.bot.qq.com').replace(/\/+$/, '');
++                const res = await fetch(`${base}/gateway`, { headers: { Authorization: `QQBot ${token}` } });
++                await res.arrayBuffer().catch(() => { });
++            }
++            catch {
++                /* 预热失败静默：不影响审批与消息主流程 */
++            }
++        })();
++    };
++    const approvalChannel = new ApprovalChannel(manager, sender, config, logger, warmApprovalApi);
+     manager.approvalChannel = approvalChannel;
+     approvalChannel.install(ctx);
+     // ── 按钮点击回调（interaction）：统一分发到问答/审批通道 ──
+-    bot.on('interaction', async (_iCtx, event) => {
++    bot.on('interaction', async (iCtx, event) => {
+         // scope/targetId 推导对齐消息事件（inbound.ts）：按 scene 判定类型，群用 group_openid，私聊用 user_openid
+         const scope = event.scene === 'group' ? 'group' : 'c2c';
+         const targetId = scope === 'group' ? (event.group_openid ?? event.user_openid) : event.user_openid;
+         // 记录互动事件 id，作为后续被动回复候选（event_id）
+         cacheEventId(scope, targetId, event.id);
++        // 先回执、后派发（2026-12-05）。派发会立刻 settle 审批 → 起审批流水线（spawn pwsh、
++        // 沙箱准备）把事件循环占住 1.5s 以上，回执的 HTTP 往返被挤到后面，QQ 客户端
++        // 等不到就在按钮上弹「请求第三方失败」。回执只需要知道「是不是我们的按钮」，
++        // 用 button_data 的顶层 t 判别即可，不必等派发结果。
++        const raw = event.data?.resolved?.button_data;
++        const button = raw ? decodeButtonData(raw) : undefined;
++        const ours = button !== undefined && (button.t === 'approval' || button.t === 'question');
++        const code = ours ? 0 : 3;
++        const startedAt = Date.now();
++        const receivedAt = typeof iCtx?.receivedAt === 'number' ? iCtx.receivedAt : startedAt;
++        let ok = false;
++        let errorName = null;
++        let httpStatus = null;
++        let bizCode = null;
++        try {
++            await bot.acknowledgeInteraction(event.id, code);
++            ok = true;
++        }
++        catch (err) {
++            errorName = err?.name ?? typeof err;
++            httpStatus = err?.httpStatus ?? null;
++            bizCode = err?.bizCode ?? null;
++            logger.warn(`im-qqbot: interaction ack failed code=${code} err=${errorName} http=${httpStatus} biz=${bizCode}`);
++        }
++        const ackMs = Date.now() - startedAt;
++        // 回执已经发出去，再 settle 审批、跑后续流水线
+         const matched = dispatchInteraction(event, manager);
+-        await bot.acknowledgeInteraction(event.id, matched ? 0 : 3).catch(() => { });
++        const finishedAt = Date.now();
++        appendAckLog({
++            at: new Date(finishedAt).toISOString(),
++            scope,
++            ours,
++            matched,
++            code,
++            ok,
++            ackMs,
++            sinceReceivedMs: finishedAt - receivedAt,
++            errorName,
++            httpStatus,
++            bizCode,
++        });
+     });
+     bot.on('error', (err) => {
+         logger.error(`bot error: ${err instanceof Error ? err.message : String(err)}`);
